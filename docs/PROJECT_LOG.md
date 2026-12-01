@@ -1,6 +1,6 @@
 # PROJECT_LOG
 
-## Current Scope (v1.0.2)
+## Current Scope (v1.1.0)
 
 - **Extension para Forge Neo** — Browse, download e organize modelos do CivitAI diretamente no WebUI com suporte a Gradio 4+
 - **Auto-organização inteligente** — Modelos organizados por base model (SDXL/, Pony/, FLUX/, Wan/, etc.) com backup/rollback automático e suporte a subpastas por subtipo Wan (I2V/T2V/TI2V)
@@ -14,13 +14,42 @@
 
 **Stack:** Python 3.x + Gradio 4.40.0 + Forge Neo + Aria2 + JavaScript vanilla  
 **Features ativas:** Multi-Source Browser (CivitAI/CivArchive/ModelScope/Arc en Ciel + URL paste), Download Queue, Local Models (self-contained, paginated, Update Models merged in), LoraDex, Auto-Organization, Metadata Maintenance (Verify / Resolve issues / Mark for review), Native Extra Networks cards, Dashboard, Creator Management  
-**Status (main):** v1.0.2 — Safer Updates & Correct Install Paths. Retention keeps other baseModel families, same-named sibling versions are told apart by sidecar identity, and install paths stay right for LoCon/DoRA, odd version names and file switches under auto-organize (fixes partly contributed by LastStardaughter and kumapo0313).
+**Status (main):** v1.1.0 — Multi-Version Pages. Cards flag pages with several downloadable versions (inside the base filter), the model panel lists every version under "Versions to download" and queues what is ticked (extras as additions, never replacing, with a suffix on filename clashes), and Download all selected honors the ticks.
 **Status (branch `revamp`):** promoted to `main` as v1.0.0. The branch is no longer a separate development line; its history is kept under "Linha do Tempo — Branch `revamp`".  
 **Twin project:** sd-civitai-browser-ex (Gradio 3, A1111/Forge Classic) — mudanças específicas do Neo não devem migrar automaticamente
 
 ---
 
 ## Linha do Tempo
+
+### 2026-11-29 — Multi-version pages: "N versions" badge, "Also download" checklist, batch summary
+
+**Why:** Many creators publish several models or variants on one page (model 2674806: four poses × MOSS Image / Krea 2 / Klein 9B). Download only took the selected version (or the newest, in a batch), and nothing told the user there was more on the page. Telling iterations apart from variants by name was dropped: names follow no pattern. Everything just counts versions, and respects the active base-model filter as the dropdown already does.
+
+**What changed:**
+- **Card badge:** `N versions` (indigo, `.versions-badge`) when the page has more than one downloadable version inside the base filter. Browser grid only. The count runs on the list `model_list_html` has already trimmed by the early-access/paid hide settings. `model_list_html` gains `base_filter`, passed from `initial_model_page` / `next_model_page`. New setting `civitai_neo_show_versions_badge` (default on).
+- **Detail panel:** a `gr.CheckboxGroup` "Also download" under Model/Version/File. The dropdown still drives the whole panel; the checklist lists the page's other versions inside the base filter that are not shown, not installed and not gated (`build_version_checklist`). Its choices come from the dropdown's labels (`version_choices_state`), so no extra tree walk. It refreshes on model select, version select and after each finished download (`download_finish` returns the choices as a 7th output).
+- **Download button:** `download_with_extras` queues the shown version through `download_start` (file, filename and folder from the panel, unchanged), then the ticked extras through `selected_to_queue(extra_version_ids=…, extras_only=True, keep_installed=True)`.
+- **Extras are additions:** no retention, API filename, and `unique_download_filename` appends the version name (then `_2`, `_3`) when the name clashes with a queued item or a file on disk, so a same-named version never replaces another.
+- **Batch:** ticks are remembered per model (`gl.panel_extra_selections`). "Download all selected" queues them on top of the auto-resolved version, then forgets them. When the batch has more than one model, a summary lists models that still have free, uninstalled versions in the filter (`count_versions_left_behind`).
+
+**Files changed:** `scripts/civitai_api.py`, `scripts/civitai_download.py`, `scripts/civitai_gui.py`, `scripts/civitai_global.py`, `style.css`, `tests/test_multi_version.py`, `docs/PROJECT_LOG.md`.
+
+**Validation:** `tests/test_multi_version.py` 13 passed (counts, checklist, label→id mapping, left-behind, filename dedupe). Full suite: 554 passed. Dropdown callback returns 19 values for 19 outputs. WebUI smoke test pending — the Gradio wiring is not covered by tests.
+
+**Follow-up (same day):** the badge counted early-access/paid versions while the checklist cannot offer them, so model 2674806 under a MOSS filter showed "3 versions" with no checklist. `count_page_versions` now skips gated versions too.
+
+**Follow-up 2 (same day, after the first WebUI test):** the checklist now lists EVERY version of the page inside the base filter — the shown one, installed ones and early-access/paid ones — with the dropdown's labels, renamed "Versions to download". The ticked set is what Download queues: the shown version through `download_start` when ticked, the rest as additions (`downloadable_version_ids` drops installed and gated ticks). Only the shown free version starts ticked; nothing ticked falls back to the old single download. A tick on another version also reveals the Download button, which the panel hides while the shown version is installed. In a batch, a model's remembered ticks now REPLACE its auto-resolved version instead of being added on top.
+
+**Known limits:** Deleting a model from the panel refreshes the dropdown but not the checklist (until the next version/model select). Extras use the primary file and the batch folder rules (auto-organize or default subfolder), not the panel's folder box.
+
+### 2026-11-29 — Free versions no longer blocked by early-access successors
+
+**What changed:** Downloading "Bikini MOSS" (version 3487714, free) of model 2674806 from the Browser failed with "is in Early Access", because the two newest versions of the model are in early access. Root cause: `download_start` (the single Browser download) called `create_model_item` without `version_id`. The pre-flight check in `download_file` then fell back to `modelVersions[0]`, which is the newest version, and applied that version's gate to the version actually selected. The batch path (`selected_to_queue`) already passed the id. Fixes: `download_start` now gets the id from the download URL with the new `_api.version_id_from_download_url()`. `download_file` uses the new `_api.find_queued_version()`, which tries the explicit id, then the id in the URL, then a version name matching exactly one version. If none matches it returns None, and the local pre-flight is skipped: CivitAI's redirect decides, and `get_download_link` already catches purchase pages. Side effect: single downloads now carry `version_id`, so the SHA-mismatch recheck in `download_file` also runs for them.
+
+**Files changed:** `scripts/civitai_api.py`, `scripts/civitai_download.py`, `tests/test_early_access.py`, `docs/PROJECT_LOG.md`.
+
+**Validation:** `TestFindQueuedVersion` (6 tests, built on the real version layout of model 2674806). Full suite: 541 passed (535 before). WebUI smoke test pending: Bikini MOSS should download, and Cock Near Face MOSS should still be blocked until 2026-12-02.
 
 ### 2026-11-15 — Ported three fixes from the kumapo0313 fork + auto-organize on file switch
 

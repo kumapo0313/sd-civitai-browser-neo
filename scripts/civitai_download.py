@@ -535,7 +535,14 @@ def custom_download_filename(requested, api_filename):
     return name
 
 
-def selected_to_queue(model_list, subfolder, download_start, create_json, current_html, forced_version_ids=None, keep_installed=False, origin='browser', base_filter=None, forced_file_labels=None, forced_file_names=None):
+def _unique_queue_filename(install_path, filename, version_name):
+    """Queue-aware wrapper around _api.unique_download_filename."""
+    queued = [os.path.join(str(it.get('install_path') or ''), str(it.get('model_filename') or ''))
+              for it in gl.download_queue]
+    return _api.unique_download_filename(install_path, filename, version_name, queued)
+
+
+def selected_to_queue(model_list, subfolder, download_start, create_json, current_html, forced_version_ids=None, keep_installed=False, origin='browser', base_filter=None, forced_file_labels=None, forced_file_names=None, extra_version_ids=None, extras_only=False):
     """Enqueue models for download.
 
     Args:
@@ -549,6 +556,13 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
             (retention is skipped). Default False = replace the old version.
         origin: which tab initiated the download ('browser' | 'local') — carried on each
             queue item so the UI can show progress only in the originating tab.
+        extra_version_ids: Optional dict mapping model_id (str) -> version IDs the user
+            ticked in the detail panel's version checklist. For those models they
+            replace auto-resolution and are queued as ADDITIONS: no retention (nothing
+            installed is replaced), the API filename, and a version suffix when the
+            name would collide with another queued or existing file.
+        extras_only: queue only the extra versions (the panel already queued the
+            version it shows through download_start).
     """
     global total_count, current_count
     if gl.download_queue:
@@ -563,6 +577,7 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
     enqueued_count = 0
     skipped_names = []
     already_current_names = []
+    left_behind = []  # (model_name, count) — other versions on the page not queued
 
     ## === ANXETY EDITs ===
     known_items = _all_known_items(origin)
@@ -598,7 +613,11 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
         model_folder = _api.contenttype_folder(content_type, desc)
 
         # Resolve which versions to download
-        if forced_version_ids and str(model_id) in forced_version_ids:
+        if extras_only or str(model_id) in (extra_version_ids or {}):
+            # Ticked in the panel's version checklist: those versions ARE the choice
+            # for this model, so auto-resolution steps aside.
+            versions_to_download = []
+        elif forced_version_ids and str(model_id) in forced_version_ids:
             # Revamp: user selected specific versions from the update-mode card
             selected_ids = forced_version_ids[str(model_id)]
             versions_to_download = [v for v in versions_list if v.get('id') in selected_ids]
@@ -607,7 +626,12 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
             versions_to_download = _resolve_versions_to_download(
                 versions_list, model_folder, base_filter=base_filter, installed_scan=_batch_scan)
 
-        if not versions_to_download:
+        wanted_extras = [str(x) for x in (extra_version_ids or {}).get(str(model_id), [])]
+        resolved_ids = {str(v.get('id')) for v in versions_to_download}
+        extra_versions = [v for v in versions_list
+                          if str(v.get('id')) in wanted_extras and str(v.get('id')) not in resolved_ids]
+
+        if not versions_to_download and not extra_versions:
             if forced_version_ids and str(model_id) in forced_version_ids:
                 skipped_names.append(model_name)
                 debug_print(
@@ -620,14 +644,16 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
                 )
             continue
 
-        for version in versions_to_download:
+        queued_ids_for_model = set()
+        for version, is_extra in ([(v, False) for v in versions_to_download]
+                                  + [(v, True) for v in extra_versions]):
             version_name = version.get('name')
             version_id = version.get('id')
             output_basemodel = version.get('baseModel')
             files = version.get('files', [])
             chosen_file = None
 
-            forced_label = (forced_file_labels or {}).get(str(model_id))
+            forced_label = None if is_extra else (forced_file_labels or {}).get(str(model_id))
             if forced_label and files:
                 for f in files:
                     f_metadata = f.get('metadata') or {}
@@ -648,7 +674,7 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
 
             if chosen_file:
                 model_filename = _api.cleaned_name(chosen_file.get('name'))
-                if len(versions_to_download) == 1:
+                if len(versions_to_download) == 1 and not is_extra:
                     model_filename = custom_download_filename(
                         (forced_file_names or {}).get(str(model_id)), model_filename) or model_filename
                 model_sha256 = chosen_file.get('hashes', {}).get('SHA256')
@@ -738,7 +764,11 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
             # installed file of the SAME baseModel counts as the old version; anything we
             # cannot classify is kept.
             old_file_path = None
-            if not keep_installed and output_basemodel:
+            if is_extra:
+                # An extra version is an addition, never an update: keep whatever
+                # is installed and never overwrite a same-named file.
+                model_filename = _unique_queue_filename(install_path, model_filename, version_name)
+            elif not keep_installed and output_basemodel:
                 if gl.update_items:
                     for _upd in gl.update_items:
                         if not _api.model_id_matches(_upd.get('model_id'), model_id):
@@ -763,9 +793,15 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
                 gl.download_queue.append(model_item)
                 total_count += 1
                 enqueued_count += 1
+                queued_ids_for_model.add(version_id)
             else:
                 skipped_names.append(f"{model_name} ({version_name})")
                 debug_print(f"Skipped model {model_name} ({model_id}){f' version {version_name}' if version_name else ''} due to processing error")
+
+        if origin == 'browser' and queued_ids_for_model and not extras_only:
+            left = _api.count_versions_left_behind(versions_list, queued_ids_for_model, base_filter, _batch_index)
+            if left:
+                left_behind.append((model_name, left))
 
     html = download_manager_html(current_html)
     notices = []
@@ -785,6 +821,19 @@ def selected_to_queue(model_list, subfolder, download_start, create_json, curren
             f'<div style="background:#3a1a1a;border:1px solid #8b3030;border-radius:6px;'
             f'padding:8px 12px;margin:4px 0;color:#ff9999;font-size:13px;">'
             f'⚠️ Skipped {len(skipped_names)} model(s) — could not load info: {names_str}'
+            f'</div>'
+        )
+    if left_behind and requested_count > 1:
+        rows = ''.join(
+            f'<div>• {escape(str(name))} — {n} more version{"s" if n != 1 else ""}</div>'
+            for name, n in left_behind[:8]
+        )
+        more = f'<div>…and {len(left_behind) - 8} more</div>' if len(left_behind) > 8 else ''
+        notices.append(
+            f'<div style="background:#1e1b3a;border:1px solid #4f46e5;border-radius:6px;'
+            f'padding:8px 12px;margin:4px 0;color:#c7d2fe;font-size:13px;">'
+            f'📚 {len(left_behind)} queued model(s) have other versions you did not download. '
+            f'Open the model and tick them under "Versions to download" to add them.{rows}{more}'
             f'</div>'
         )
     if notices:
@@ -1039,7 +1088,10 @@ def download_start(download_start, dl_url, model_filename, install_path, model_s
     if model_string:
         model_name, _ = _api.extract_model_info(model_string)
     install_path = _resolve_auto_organize_path(model_id, install_path)
-    model_item = create_model_item(dl_url, model_filename, install_path, model_name, version_name, model_sha256, model_id, create_json)
+    # The single-download path has no explicit version id; recover it from the
+    # download URL so the early-access pre-flight checks the selected version.
+    version_id = _api.version_id_from_download_url(dl_url)
+    model_item = create_model_item(dl_url, model_filename, install_path, model_name, version_name, model_sha256, model_id, create_json, version_id=version_id)
 
     if model_item:
         gl.download_queue.append(model_item)
@@ -1071,6 +1123,47 @@ def download_start(download_start, dl_url, model_filename, install_path, model_s
         gr.update(value='<div style="min-height: 100px;"></div>'),  # Download Progress
         gr.update(value=html)  # Download Manager HTML
     )
+
+def download_with_extras(download_start_value, dl_url, model_filename, install_path, model_string, version_name, model_sha256, model_id, create_json, current_html, checked_labels=None, base_filter=None):
+    """Download button of the Browser panel: download what the version checklist ticks.
+
+    The version shown in the dropdown goes through download_start exactly as before
+    (its file, filename and folder come from the panel) when it is ticked. Every
+    other ticked version is queued as an addition through selected_to_queue. With
+    nothing ticked (or no checklist, i.e. a single-version page) the shown version
+    is downloaded, as it always was.
+    """
+    if not checked_labels or not model_string:
+        return download_start(download_start_value, dl_url, model_filename, install_path, model_string,
+                              version_name, model_sha256, model_id, create_json, current_html)
+
+    model_name, mid = _api.extract_model_info(model_string)
+    item = next((it for it in _all_known_items('browser') if _api.model_id_matches(it.get('id'), mid)), None)
+    versions = (item or {}).get('modelVersions', [])
+    shown_name = _api.strip_version_suffixes(version_name)
+    shown_ticked = any(_api.strip_version_suffixes(label) == shown_name for label in checked_labels)
+    other_labels = [label for label in checked_labels if _api.strip_version_suffixes(label) != shown_name]
+    other_ids = _api.downloadable_version_ids(versions, other_labels)
+    getattr(gl, 'panel_extra_selections', {}).pop(str(mid), None)
+
+    result = None
+    number, html = download_start_value, current_html
+    if shown_ticked:
+        result = download_start(download_start_value, dl_url, model_filename, install_path, model_string,
+                                version_name, model_sha256, model_id, create_json, current_html)
+        if isinstance(result[3], dict):
+            number = result[3].get('value', number)
+        if isinstance(result[5], dict):
+            html = result[5].get('value', html)
+    if not other_ids:
+        return result if result is not None else download_start(
+            download_start_value, dl_url, model_filename, install_path, model_string,
+            version_name, model_sha256, model_id, create_json, current_html)
+    return selected_to_queue(
+        json.dumps([f"{model_name} ({mid})"]), None, number, create_json, html,
+        keep_installed=True, origin='browser', base_filter=base_filter,
+        extra_version_ids={str(mid): other_ids}, extras_only=True)
+
 
 def download_finish(model_filename, version, model_id):
     if model_id:
@@ -1104,7 +1197,8 @@ def download_finish(model_filename, version, model_id):
         gr.update(interactive=False, visible=False),  # Cancel All Button
         gr.update(interactive=Del, visible=Del),  # Delete Button
         gr.update(value='<div style="min-height: 0px;"></div>'),  # Download Progress
-        gr.update(value=version, choices=version_choices)  # Version Dropdown
+        gr.update(value=version, choices=version_choices),  # Version Dropdown
+        list(version_choices),  # Version choices state (refreshes the version checklist)
     )
 
 def download_cancel():
@@ -1242,14 +1336,17 @@ def download_file(url, file_path, install_path, model_id, progress=gr.Progress()
                 model_json = item.get('model_json', {})
                 items = model_json.get('items', [])
                 if items and 'modelVersions' in items[0]:
-                    versions = items[0]['modelVersions'] or []
-                    # Check the version actually queued, not modelVersions[0]:
-                    # a model can mix free and paid versions, so the first entry
-                    # says nothing about the one being downloaded.
-                    queued_id = item.get('version_id')
-                    version = next(
-                        (v for v in versions if queued_id and str(v.get('id')) == str(queued_id)),
-                        versions[0] if versions else None
+                    # Check the version actually queued, never modelVersions[0]:
+                    # a model can mix free and gated versions, so the first entry
+                    # says nothing about the one being downloaded. When the queued
+                    # version can't be identified, skip the local pre-flight and
+                    # let CivitAI's redirect decide (get_download_link catches the
+                    # purchase/early-access page).
+                    version = _api.find_queued_version(
+                        items[0]['modelVersions'],
+                        version_id=item.get('version_id'),
+                        dl_url=item.get('dl_url') or url,
+                        version_name=item.get('version_name'),
                     )
                     if version:
                         access_kind = _api.get_access_kind(version)
