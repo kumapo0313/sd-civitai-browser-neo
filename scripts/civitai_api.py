@@ -107,7 +107,10 @@ MODEL_TYPE_DISPLAY_NAMES = {
     'AestheticGradient': 'Aesthetic',
     'MotionModule': 'Motion',
     'Workflows': 'Workflow',
-    'Wildcards': 'Wildcard'
+    'Wildcards': 'Wildcard',
+    'TextEncoder': 'Text Encoder',
+    'VisionLanguage': 'Vision LM',
+    'CLIPVision': 'CLIP Vision'
 }
 
 def get_display_type(type_name):
@@ -466,7 +469,11 @@ BASE_MODEL_SHORT = {
     'krea 2 turbo':         'Krea',
     'qwen 2.1':             'Q21',
     'qwen':                 'Qwen',
+    'minimax h3 image':     'H3',
     'minimax h3':           'H3',
+    'ming image design layer 0.1': 'Ming',
+    'ming image design 0.1':       'Ming',
+    'ming image':           'Ming',
     'moss image':           'MOSS',
     'moss image base':      'MOSS',
     'iris 3b':              'Iris',
@@ -474,6 +481,9 @@ BASE_MODEL_SHORT = {
     'zimageturbo':          'ZIT',
     'zimagebase':           'ZIT',
     'ernie':                'Ernie',
+    'fibo 2.0':             'Fibo',
+    'fibo 2.0 turbo':       'Fibo',
+    'fibo':                 'Fibo',
     'lumina':               'Lum',
     'anima':                'Anima',
     'chroma':               'Chr',
@@ -641,6 +651,116 @@ def normalize_sha256(sha256_hash):
         return None
     return sha256_hash.strip().upper()
 
+def _version_identity_installed(version, existing_files_sha256, existing_version_ids):
+    """True when a version is installed by identity: cached modelVersionId or file SHA256."""
+    if version.get('id') in (existing_version_ids or set()):
+        return True
+    for file in version.get('files', []):
+        file_sha256 = normalize_sha256(file.get('hashes', {}).get('SHA256', ''))
+        if file_sha256 and file_sha256 in (existing_files_sha256 or set()):
+            return True
+    return False
+
+def _version_name_installed(version, existing_files):
+    """True when any file of the version exists on disk under the same file name."""
+    return any((file.get('name') or '').lower() in (existing_files or set())
+               for file in version.get('files', []))
+
+def installed_version_flags(versions, existing_files, existing_files_sha256, existing_version_ids):
+    """Per-version "is installed" flags for one model's version list.
+
+    Identity (cached modelVersionId / SHA256) is authoritative. The file name is
+    only a fallback when NO version of the model matched by identity (legacy
+    installs without a .json sidecar) — creators often re-upload a fixed version
+    under the same file name, and a name match would then flag the new, not yet
+    downloaded version as installed and hide the update.
+    """
+    flags = [_version_identity_installed(v, existing_files_sha256, existing_version_ids)
+             for v in versions]
+    if any(flags):
+        return flags
+    return [_version_name_installed(v, existing_files) for v in versions]
+
+def _find_installed_version(versions, existing_files, existing_files_sha256, existing_version_ids):
+    """First installed version (newest first), or None."""
+    flags = installed_version_flags(versions, existing_files, existing_files_sha256, existing_version_ids)
+    return next((v for v, installed in zip(versions, flags) if installed), None)
+
+def install_status(versions, installed_flags, base_filter=None, precise_check=None):
+    """Card status class for one model: 'civmodelcardoutdated', 'civmodelcardcrossfamily',
+    'civmodelcardinstalled', or '' when no version is installed.
+
+    Shared by the card renderer and the post-download/delete card refresh so both
+    always agree. Families are baseModels (one shared family without
+    precise_version_check). A family is current when any of its installed versions
+    is its newest (an old version kept alongside the new one is fine); the model is
+    outdated when ANY installed family is behind, so a current Anima install never
+    hides a MOSS update (aligned with version_match). An active base-model filter
+    scopes the status to the selected families. Versions are newest-first (index 0).
+    Semantic name comparison is only a tie-breaker when both names carry clean
+    numbers (v1.0 vs v2.0); free-text names fall back to the array index.
+    """
+    if precise_check is None:
+        precise_check = getattr(opts, 'precise_version_check', True)
+    versions = versions or []
+    installed = [(idx, (v.get('baseModel') or '').strip(), v.get('name', ''))
+                 for idx, (v, flag) in enumerate(zip(versions, installed_flags)) if flag]
+    if not installed:
+        return ''
+
+    base_newest_idx = {}  # baseModel -> newest (lowest) index
+    for idx, version in enumerate(versions):
+        base_newest_idx.setdefault((version.get('baseModel') or '').strip(), idx)
+
+    family_current = {}
+    for idx, bm, version_name in installed:
+        newest_idx = base_newest_idx.get(bm, 0) if precise_check else 0
+        newest_name = versions[newest_idx].get('name', '')
+        _f1, inst_parts = _file.extract_version_from_ver_name(version_name)
+        _f2, newest_parts = _file.extract_version_from_ver_name(newest_name)
+        if inst_parts and newest_parts:
+            outdated = _file.compare_version_parts(inst_parts, newest_parts) < 0
+        else:
+            outdated = idx > newest_idx
+        family = bm if precise_check else ''
+        family_current[family] = family_current.get(family, False) or not outdated
+
+    wanted_bases = _base_filter_set(base_filter) if precise_check else set()
+    scoped = {f: c for f, c in family_current.items() if f.lower() in wanted_bases}
+    if not all((scoped or family_current).values()):
+        return 'civmodelcardoutdated'
+
+    # Cross-family (blue): another baseModel you don't have has a version NEWER
+    # than your newest installed one (old/abandoned lineages are ignored).
+    installed_bases = {bm for _idx, bm, _n in installed}
+    my_newest_idx = min(idx for idx, _bm, _n in installed)
+    if precise_check and any(bm not in installed_bases and newest_i < my_newest_idx
+                             for bm, newest_i in base_newest_idx.items()):
+        return 'civmodelcardcrossfamily'
+    return 'civmodelcardinstalled'
+
+def install_status_from_choices(versions, version_choices, base_filter=None):
+    """install_status() for a model whose installed versions are known only from its
+    version dropdown labels ('[Installed]' suffix), e.g. right after a download.
+
+    Applies the grid's version filters (no files, hidden early-access/paid) so the
+    refreshed card gets the same colour a fresh render would give it.
+    """
+    installed_names = {strip_version_suffixes(c) for c in (version_choices or [])
+                       if '[Installed]' in str(c)}
+    hide_early = getattr(opts, 'hide_early_access', True)
+    hide_paid = getattr(opts, 'hide_paid_models', False)
+    visible = []
+    for version in versions or []:
+        if not version.get('files'):
+            continue
+        kind = get_access_kind(version)
+        if (hide_early and kind == ACCESS_EARLY) or (hide_paid and kind == ACCESS_PAID):
+            continue
+        visible.append(version)
+    flags = [(v.get('name') or '').strip() in installed_names for v in visible]
+    return install_status(visible, flags, base_filter=base_filter)
+
 def safe_json_load(file_path):
     """Safely load JSON file with error handling"""
     if not os.path.exists(file_path):
@@ -665,6 +785,31 @@ def safe_json_save(file_path, data):
         return False
 
 
+# CivitAI content types that Forge Neo loads from another type's folder. They share
+# that type's destination, extra directories and default-subfolder setting, the way
+# LoCon/DoRA share LORA's. UNet files are diffusion-only checkpoints (Forge Neo picks
+# them in the checkpoint dropdown); CLIP, LLM and VisionLanguage uploads are text
+# encoders (Qwen3 for Z-Image, Qwen-VL, CLIP-L/G) picked in the VAE / Text Encoder menu.
+CONTENT_TYPE_FOLDER_ALIASES = {
+    'UNet': 'Checkpoint',
+    'CLIP': 'TextEncoder',
+    'LLM': 'TextEncoder',
+    'VisionLanguage': 'TextEncoder',
+}
+
+
+# CivitAI content types Forge Neo cannot use: ComfyUI workflows (Workflows,
+# ComfyWorkflows) and hypernetworks (no loader in Forge Neo). They are not offered
+# in the content-type filter, and model_list_html drops them from the grid because
+# an unfiltered search (no `types` param) returns every type.
+HIDDEN_CONTENT_TYPES = frozenset({'Workflows', 'ComfyWorkflows', 'Hypernetwork'})
+
+
+def folder_content_type(content_type):
+    """The content type whose folder and settings a given type uses."""
+    return CONTENT_TYPE_FOLDER_ALIASES.get(content_type, content_type)
+
+
 def contenttype_folder(content_type, desc=None, custom_folder=None):
     """
     Returns the appropriate folder path for a given content type.
@@ -675,6 +820,7 @@ def contenttype_folder(content_type, desc=None, custom_folder=None):
     Returns:
         Path: The resolved folder path for the content type, or None if not found.
     """
+    content_type = folder_content_type(content_type)                            # UNet -> Checkpoint, LLM -> TextEncoder, ...
     desc_upper  = (desc or 'PLACEHOLDER').upper()                               # Uppercase description for type checks
     main_models = Path(custom_folder) if custom_folder else Path(models_path)   # Main models folder path
     main_data   = Path(custom_folder) if custom_folder else Path(data_path)     # Main data folder path (WebUI root)
@@ -704,6 +850,10 @@ def contenttype_folder(content_type, desc=None, custom_folder=None):
         'LoCon': lambda: resolve_path('lora_dirs', resolve_path('lora_dir', main_models / 'Lora')), # 💩
         'DoRA': lambda: resolve_path('lora_dirs', resolve_path('lora_dir', main_models / 'Lora')),  # 💩
         'VAE': lambda: resolve_path('vae_dirs', resolve_path('vae_dir', main_models / 'VAE')),
+        # Forge Neo only has the plural --text-encoder-dirs flag (no singular form).
+        'TextEncoder': lambda: resolve_path('text_encoder_dirs', main_models / 'text_encoder'),
+        # Built-in IP-Adapter loads its image encoders from <preprocessor dir>/clip_vision.
+        'CLIPVision': lambda: resolve_path('controlnet_preprocessor_models_dir', main_models / 'ControlNetPreprocessor') / 'clip_vision',
         'Controlnet': lambda: resolve_path('controlnet_dir', main_models / 'ControlNet'),
         'Poses': lambda: main_models / 'Poses',
         'MotionModule': lambda: ext_dir / 'sd-webui-animatediff' / 'model',
@@ -783,6 +933,7 @@ _MULTI_DIR_CONTENT_TYPES = {
     'LoCon':      ('lora_dir', 'lora_dirs'),
     'DoRA':       ('lora_dir', 'lora_dirs'),
     'VAE':        ('vae_dir', 'vae_dirs'),
+    'TextEncoder': (None, 'text_encoder_dirs'),
 }
 
 
@@ -814,7 +965,7 @@ def contenttype_folders(content_type, desc=None, custom_folder=None):
     if custom_folder:
         return folders
 
-    single_attr, plural_attr = _MULTI_DIR_CONTENT_TYPES.get(content_type, (None, None))
+    single_attr, plural_attr = _MULTI_DIR_CONTENT_TYPES.get(folder_content_type(content_type), (None, None))
     if single_attr:
         _add(getattr(cmd_opts, single_attr, None))
     if plural_attr:
@@ -841,6 +992,8 @@ def update_mode_page_html(content_type_filter, base_filter, tile_count, current_
             'Checkpoint': 'CKPT', 'LORA': 'LORA', 'LoCon': 'LORA', 'DoRA': 'LORA',
             'TextualInversion': 'TI', 'Controlnet': 'CTRL', 'VAE': 'VAE',
             'Upscaler': 'UPSCL', 'Wildcards': 'WILD', 'Workflows': 'WFLOW',
+            'UNet': 'UNET', 'TextEncoder': 'TE', 'CLIP': 'CLIP', 'LLM': 'LLM',
+            'VisionLanguage': 'VLM', 'CLIPVision': 'CLIPV',
         }
         return _map.get(model_type, (model_type or 'UNK')[:4].upper())
 
@@ -1028,22 +1181,12 @@ def model_list_html(json_data, target='', *, direct_url=False, base_filter=None)
         model_uploader_card = (_creator_data.get('username', '') or '').strip()
         fav_class = ' civcard-favorite' if model_uploader_card in favorite_creators else ''
 
-        # Find the first installed version or fallback to the first version
-        display_version = None
-        for version in item.get('modelVersions', []):
-            if version.get('id') in existing_version_ids:
-                display_version = version
-                break
-            for file in version.get('files', []):
-                file_name = file['name']
-                file_sha256 = normalize_sha256(file.get('hashes', {}).get('SHA256', ''))
-                name_match = file_name.lower() in existing_files
-                sha256_match = file_sha256 and file_sha256 in existing_files_sha256
-                if name_match or sha256_match:
-                    display_version = version
-                    break
-            if display_version:
-                break
+        # Find the first installed version or fallback to the first version.
+        # Identity (cached version id / SHA256) wins over the file name: creators
+        # often re-upload a fixed version under the SAME file name, and a name
+        # match would then wrongly mark the new version as the installed one.
+        display_version = _find_installed_version(
+            item.get('modelVersions', []), existing_files, existing_files_sha256, existing_version_ids)
 
         # Fallback to first version if no installed version found
         if not display_version and item['modelVersions']:
@@ -1139,33 +1282,26 @@ def model_list_html(json_data, target='', *, direct_url=False, base_filter=None)
         if model_versions:
             precise_check = getattr(opts, 'precise_version_check', True)
 
-            # Newest (lowest) array index per baseModel; index 0 is newest overall.
-            base_newest_idx = {}
-            for idx, version in enumerate(model_versions):
-                bm = (version.get('baseModel') or '').strip()
-                if bm not in base_newest_idx:
-                    base_newest_idx[bm] = idx
-
             installed_entries = []     # (idx, baseModel, version_name)
             installed_basemodels = []  # ordered unique baseModels installed
             installed_versions_found = set()
 
             # --- Collect installation info ---
+            # Identity first, file name only as a fallback (see installed_version_flags):
+            # a same-named re-upload must not count as installed.
+            installed_flags = installed_version_flags(
+                model_versions, existing_files, existing_files_sha256, existing_version_ids)
             for idx, version in enumerate(model_versions):
                 version_name = version.get('name', '')
-                version_installed = False
-                by_id = version.get('id') in existing_version_ids
-                for file in version.get('files', []):
-                    file_name = file['name'].lower()
-                    file_sha256 = normalize_sha256(file.get('hashes', {}).get('SHA256', ''))
-                    if by_id or (file_sha256 and file_sha256 in existing_files_sha256) or (file_name in existing_files):
-                        # Store SHA256 of first installed file found (for delete button)
-                        if not installed_file_sha256:
-                            installed_file_sha256 = file_sha256
-                        version_installed = True
-                        break
-                if by_id and not version_installed:
-                    version_installed = True  # cached version id matched even with no/odd file list
+                version_installed = installed_flags[idx]
+                if version_installed and not installed_file_sha256:
+                    # Store SHA256 of the installed version's file (for delete button):
+                    # the file whose hash is on disk, else the version's first file.
+                    _shas = [normalize_sha256(f.get('hashes', {}).get('SHA256', ''))
+                             for f in version.get('files', [])]
+                    installed_file_sha256 = next(
+                        (s for s in _shas if s and s in existing_files_sha256),
+                        _shas[0] if _shas else None)
                 if version_installed:
                     bm = (version.get('baseModel') or '').strip()
                     installed_entries.append((idx, bm, version_name))
@@ -1176,51 +1312,8 @@ def model_list_html(json_data, target='', *, direct_url=False, base_filter=None)
             installed_versions_count = len(installed_versions_found)
 
             if installed_entries:
-                has_outdated = False
-                has_latest = False
-
-                for idx, bm, version_name in installed_entries:
-                    if precise_check:
-                        newest_idx = base_newest_idx.get(bm, 0)
-                    else:
-                        newest_idx = 0
-                    newest_name = model_versions[newest_idx].get('name', '')
-
-                    # Prefer semantic comparison only when both names are clean numbers.
-                    _f1, inst_parts = _file.extract_version_from_ver_name(version_name)
-                    _f2, newest_parts = _file.extract_version_from_ver_name(newest_name)
-                    if inst_parts and newest_parts:
-                        outdated = _file.compare_version_parts(inst_parts, newest_parts) < 0
-                    else:
-                        outdated = idx > newest_idx
-
-                    if outdated:
-                        has_outdated = True
-                    else:
-                        has_latest = True
-
-                # has_latest wins: if any installed version is the newest for its
-                # baseModel, the model is "up to date" for you (green/blue).
-                if has_latest:
-                    # Cross-family (blue): the model offers another baseModel you
-                    # don't have AND that lineage has something NEWER than your
-                    # installed version. Versions come ordered by date (index 0 =
-                    # newest overall), so an alternative baseModel only counts when
-                    # its newest version sits at a lower index than yours. This
-                    # ignores old/abandoned variants in other baseModels.
-                    my_newest_idx = min(idx for idx, _bm, _n in installed_entries)
-                    has_cross_family = (
-                        precise_check
-                        and any(
-                            bm not in installed_basemodels and newest_i < my_newest_idx
-                            for bm, newest_i in base_newest_idx.items()
-                        )
-                    )
-                    installstatus = 'civmodelcardcrossfamily' if has_cross_family else 'civmodelcardinstalled'
-                elif has_outdated:
-                    installstatus = 'civmodelcardoutdated'
-                else:
-                    installstatus = 'civmodelcardinstalled'
+                installstatus = install_status(model_versions, installed_flags,
+                                               base_filter=base_filter, precise_check=precise_check)
 
             # Multi-family badge: when versions of multiple distinct baseModels are
             # installed on the same model (e.g. Pony AND Illustrious), show all
@@ -1437,6 +1530,8 @@ def model_list_html(json_data, target='', *, direct_url=False, base_filter=None)
     # Filter model versions and items
     filtered_items = []
     for item in json_data.get('items', []):
+        if item.get('type') in HIDDEN_CONTENT_TYPES:
+            continue
         versions = filter_versions(item, hide_early_access, hide_paid_models, current_time)
         if versions:
             item['modelVersions'] = versions
@@ -3054,7 +3149,7 @@ def sub_folder_value(content_type, desc=None):
                 folder = getattr(opts, f"{upscale_type}_default_subfolder", folder)
                 break  # stop at first match — was missing before, caused ESRGAN to always win
     else:
-        folder = getattr(opts, f"{content_type}_default_subfolder", 'None')
+        folder = getattr(opts, f"{folder_content_type(content_type)}_default_subfolder", 'None')
     if folder is None:
         return 'None'
     return folder

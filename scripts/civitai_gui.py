@@ -202,18 +202,22 @@ def txt2img_output(image_url):
 def get_base_models():
     # Curated on purpose: CivitAI lists base models Forge Neo cannot run, so
     # only models supported natively or through a Forge Neo extension belong
-    # here. Labels verified with CivitAI's /api/v1/enums on 2026-10-17; Iris 3B
-    # has no CivitAI label and is matched through Hugging Face and local files.
+    # here. Labels verified with CivitAI's /api/v1/enums on 2026-12-01. Some
+    # labels (Fibo 2.0, SDXL 0.9/LCM/Distilled, Wan Video) are retired
+    # from CivitAI's own filter but the API still accepts them and returns
+    # models. Iris 3B has no CivitAI label and is matched through Hugging Face,
+    # ModelScope and local files.
     # Keep this list in sync with get_model_categories() and BASE_MODEL_SHORT.
     return [
         'Anima',
         'Chroma',
         'Ernie',
+        'Fibo 2.0',
+        'Fibo 2.0 Turbo',
         'Flux.1 D',
         'Flux.1 Krea',
         'Flux.1 Kontext',
         'Flux.1 S',
-        'Flux.2 D',
         'Flux.2 Klein 4B',
         'Flux.2 Klein 4B-base',
         'Flux.2 Klein 9B',
@@ -229,9 +233,11 @@ def get_base_models():
         'LTXV 2.3',
         'LTXV 2.5',
         'Lumina',
+        'Ming Image Design 0.1',
+        'Ming Image Design Layer 0.1',
         'MiniMax H3',
+        'MiniMax H3 Image',
         'MOSS Image',
-        'MOSS Image Base',
         'NoobAI',
         'Other',
         'Pony',
@@ -248,14 +254,12 @@ def get_base_models():
         'SDXL Distilled',
         'SDXL Hyper',
         'SDXL Lightning',
-        'SDXL Turbo',
         'Wan Video',
         'Wan Video 1.3B t2v',
         'Wan Video 14B i2v 480p',
         'Wan Video 14B i2v 720p',
         'Wan Video 14B t2v',
         'Wan Video 2.2 I2V-A14B',
-        'Wan Video 2.2 TI2V-5B',
         'Wan Video 2.2 T2V-A14B',
         'Wan Video 2.5 I2V',
         'Wan Video 2.5 T2V',
@@ -300,20 +304,29 @@ def on_ui_tabs():
 
     content_choices = _file.get_content_choices()
     scan_choices = _file.get_content_choices(scan_choices=True)
+    local_content_choices = _file.get_content_choices(folders_only=True)
     
     # Local Models tab should only scan Checkpoint and LORA folders
     local_scan_choices = ['Checkpoint', 'LORA']
     
     # Dashboard can scan all model types
-    dashboard_scan_choices = ['Checkpoint', 'LORA', 'TextualInversion', 'VAE', 'Controlnet', 
+    # UNet / CLIP / LLM / VisionLanguage share the Checkpoint and TextEncoder folders,
+    # so listing them here would count the same files twice.
+    dashboard_scan_choices = ['Checkpoint', 'LORA', 'TextualInversion', 'VAE', 'TextEncoder',
+                              'CLIPVision', 'Controlnet',
                               'Upscaler', 'MotionModule', 'AestheticGradient', 'Poses', 
-                              'Detection', 'Wildcards', 'Workflows', 'Other']
+                              'Detection', 'Wildcards', 'Other']
     dashboard_scan_choices_with_all = ['All'] + dashboard_scan_choices
+
+    # Content-type pickers show the display names ("Text Encoder", "Embedding", ...)
+    # while their values stay the CivitAI type ids every callback expects.
+    def _type_choices(types):
+        return [(_api.get_display_type(t), t) for t in types]
 
     with gr.Blocks() as civitai_interface:
         gr.HTML(
             '<div style="text-align:right;opacity:0.6;font-size:12px;padding:2px 8px;letter-spacing:0.3px;">'
-            'v1.1.0</div>',
+            'v1.2.0</div>',
             elem_id='civitai_neo_version_badge'
         )
         ## Browser Tab
@@ -340,7 +353,12 @@ def on_ui_tabs():
                     with gr.Row():
                         use_search_term = gr.Radio(label='Search type:', choices=['Model name', 'User name', 'Tag', 'SHA256', 'URL'], value=_browser_defaults.get('search_type', 'Model name'), elem_id='searchType')
                     with gr.Row():
-                        content_type = gr.Dropdown(label='Content type:', choices=content_choices, value=_browser_defaults.get('content_type', None), type='value', multiselect=True, elem_id='centerText')
+                        # A saved default may hold a type no longer offered (e.g. 'Workflows').
+                        _saved_types = _browser_defaults.get('content_type') or []
+                        if isinstance(_saved_types, str):
+                            _saved_types = [_saved_types]
+                        _saved_types = [t for t in _saved_types if t in content_choices] or None
+                        content_type = gr.Dropdown(label='Content type:', choices=_type_choices(content_choices), value=_saved_types, type='value', multiselect=True, elem_id='centerText')
                     with gr.Row():
                         base_filter = gr.Dropdown(label='Base model:', multiselect=True, choices=get_base_models(), value=_browser_defaults.get('base_model', None), type='value', elem_id='centerText')
                     with gr.Row():
@@ -491,7 +509,7 @@ def on_ui_tabs():
 
                     # ── Filters + load (mirrors the Browser tab; filters what we touch) ──
                     with gr.Row(elem_id='localSearchRow'):
-                        local_content_type = gr.Dropdown(label='Content type:', choices=content_choices, value=['Checkpoint', 'LORA'], type='value', multiselect=True, elem_id='localContentType')
+                        local_content_type = gr.Dropdown(label='Content type:', choices=_type_choices(local_content_choices), value=['Checkpoint', 'LORA'], type='value', multiselect=True, elem_id='localContentType')
                         local_base_filter = gr.Dropdown(label='Base model:', choices=get_base_models(), value=None, type='value', multiselect=True, elem_id='localBaseFilter')
                         local_sort = gr.Dropdown(label='Sort by:', choices=['Name (A-Z)', 'Name (Z-A)', 'Recently downloaded', 'Oldest downloaded'], value='Name (A-Z)', type='value', elem_id='localSortBy')
                         local_page_size = gr.Dropdown(label='Per page:', choices=['25', '50', '100'], value='50', type='value', min_width=90, elem_id='localPerPage')
@@ -583,7 +601,7 @@ def on_ui_tabs():
             gr.Markdown('Bulk metadata, previews and folder organization for your installed models. Per-model updates live in the **Local Models** tab.')
 
             # Explicit content-type filter for everything scanned in this tab
-            selected_tags = gr.CheckboxGroup(elem_id='selected_tags', label='Content types to scan:', choices=scan_choices, value=['All'])
+            selected_tags = gr.CheckboxGroup(elem_id='selected_tags', label='Content types to scan:', choices=_type_choices(scan_choices), value=['All'])
 
             # Scan options (always visible)
             gr.Markdown('**⚙️ Scan options**')
@@ -687,7 +705,7 @@ def on_ui_tabs():
                 dashboard_content_types = gr.CheckboxGroup(
                     elem_id='dashboard_content_types', 
                     label='Content types to analyze:', 
-                    choices=dashboard_scan_choices_with_all
+                    choices=_type_choices(dashboard_scan_choices_with_all)
                 )
 
             with gr.Row():
@@ -2879,9 +2897,10 @@ def on_ui_settings():
         ('Upscaler', 'BSRGAN'),
         ('Upscaler', 'ESRGAN'),
         'VAE',
+        'TextEncoder',
+        'CLIPVision',
         'AestheticGradient',
         'Wildcards',
-        'Workflows',
         'Other'
     ]
 
@@ -3018,7 +3037,7 @@ def on_ui_settings():
             component_args=lambda: {'lines': 8, 'placeholder': 'Leave empty to use default categories\n\nExample:\n{\n  "SD": ["SD 1", "SD1", "SD 2", "SD2"],\n  "SDXL": ["SDXL"],\n  "Pony": ["PONY"],\n  "FLUX": ["FLUX"]\n}'},
             section=organization,
             category_id=cat_id
-        ).info('Advanced: Customize folder names and detection patterns. Leave empty for defaults (SD, SDXL, Pony, Illustrious, NoobAI, Flux.1, Flux.2, Flux.3, Krea, Wan, LTX, LTX 2, Qwen, Qwen 2.1, MiniMax H3, MOSS Image, Iris 3B, Z-Image, Ernie, Lumina, Anima, Chroma)')
+        ).info('Advanced: Customize folder names and detection patterns. Leave empty for defaults (SD, SDXL, Pony, Illustrious, NoobAI, Flux.1, Flux.2, Flux.3, Krea, Wan, LTX, LTX 2, Qwen, Qwen 2.1, MiniMax H3, Ming Image, MOSS Image, Iris 3B, Z-Image, Ernie, Fibo, Lumina, Anima, Chroma)')
     )
 
 def on_app_started(_demo, app):

@@ -45,6 +45,7 @@ import scripts.civitai_api as _api  # noqa: E402
 import scripts.browser_sources as _browser_sources  # noqa: E402
 import scripts.organization_paths as _org_paths  # noqa: E402
 import scripts.lora_categorizer as _categorizer  # noqa: E402
+import scripts.model_arch.detect as _model_arch  # noqa: E402
 from scripts.civitai_global import print, debug_print  # noqa: E402
 
 
@@ -462,7 +463,18 @@ def delete_model(delete_finish=None, model_filename=None, model_string=None, lis
     else:
         model_versions = model_ver
 
-    (model_name, ver_value, ver_choices) = _file.card_update(model_versions, model_string, list_versions, False)
+    # Full version list (if known) so the refreshed card follows the grid's per-family rule.
+    _versions = None
+    _sources = [model_json] if model_json else []
+    _sources += [getattr(gl, 'local_json_data', None), gl.json_data]
+    for _src in _sources:
+        _items = _src.get('items', []) if isinstance(_src, dict) else []
+        _hit = next((it for it in _items if _api.model_id_matches(it.get('id'), model_id)), None)
+        if _hit and _hit.get('modelVersions'):
+            _versions = _hit['modelVersions']
+            break
+    (model_name, ver_value, ver_choices) = _file.card_update(model_versions, model_string, list_versions, False,
+                                                             versions=_versions)
     selected_content_type = None
     desc = None
     if model_json:
@@ -602,8 +614,11 @@ def _get_all_model_folders():
     Forge Neo's --ckpt-dirs / --lora-dirs / --vae-dirs are walked too; resolving
     only the download destination would hide everything stored in the others.
     """
-    content_types = ['Checkpoint', 'LORA', 'LoCon', 'DoRA', 'VAE', 'Controlnet', 'Poses',
-                     'TextualInversion', 'Upscaler', 'MotionModule', 'Workflows', 'Detection', 'Other', 'Wildcards']
+    # UNet / CLIP / LLM / VisionLanguage resolve to the Checkpoint and TextEncoder
+    # folders (CONTENT_TYPE_FOLDER_ALIASES), so walking those covers them.
+    content_types = ['Checkpoint', 'LORA', 'LoCon', 'DoRA', 'VAE', 'TextEncoder', 'CLIPVision',
+                     'Controlnet', 'Poses', 'TextualInversion', 'Upscaler', 'MotionModule',
+                     'Detection', 'Other', 'Wildcards']
 
     folders_to_check = []
     for content_type in content_types:
@@ -1397,7 +1412,7 @@ def save_images(preview_html, model_filename, install_path, sub_folder, api_resp
     else:
         print('No images were downloaded.')
 
-def card_update(gr_components, model_name, list_versions, is_install):
+def card_update(gr_components, model_name, list_versions, is_install, versions=None, base_filter=None):
     if gr_components:
         version_choices = gr_components['choices']
     else:
@@ -1420,6 +1435,16 @@ def card_update(gr_components, model_name, list_versions, is_install):
 
     if not version_choices_clean:
         return model_name, list_versions, version_choices
+
+    if versions:
+        # Same rule as the grid (_api.install_status): per family, scoped by the
+        # base-model filter. The plain "is the first choice installed?" check below
+        # painted a card orange after a MOSS update just because a newer version of
+        # another family (e.g. an early-access Illustrious) sits at the top.
+        status = _api.install_status_from_choices(versions, version_choices_clean, base_filter=base_filter)
+        model_name += {'civmodelcardoutdated': '.Old', 'civmodelcardcrossfamily': '.Cross',
+                       'civmodelcardinstalled': '.New'}.get(status, '.None')
+        return model_name, version_value_clean, version_choices_clean
 
     first_version_installed = '[Installed]' in version_choices_clean[0]
     any_later_version_installed = any('[Installed]' in version for version in version_choices_clean[1:])
@@ -1461,9 +1486,11 @@ def _detect_content_type_from_path(file_path):
         if folder and file_path.startswith(str(folder)):
             return 'Upscaler'
 
+    # Prefix match: CLIPVision (models/ControlNetPreprocessor/clip_vision) must be
+    # tested before Controlnet (models/ControlNet), which is a string prefix of it.
     content_types = [
-        'Checkpoint', 'TextualInversion', 'LORA', 'Poses', 'Controlnet', 'Detection',
-        'VAE', 'Wildcards', 'AestheticGradient', 'MotionModule', 'Workflows', 'Other'
+        'Checkpoint', 'TextualInversion', 'LORA', 'Poses', 'CLIPVision', 'Controlnet', 'Detection',
+        'VAE', 'TextEncoder', 'Wildcards', 'AestheticGradient', 'MotionModule', 'Other'
     ]
     for content_type in content_types:
         folder = _api.contenttype_folder(content_type)
@@ -1738,7 +1765,8 @@ def _civarchive_scan(files, update_previews, overwrite_toggle, create_html, prog
     Returns counts for the summary: updated / not_archived / errors.
     """
     adapter = _browser_sources.get_browser_source('civarchive')
-    counts = {'updated': 0, 'not_archived': 0, 'errors': 0}
+    counts = {'updated': 0, 'not_archived': 0, 'errors': 0,
+              'not_archived_files': [], 'error_files': []}
     total = len(files)
 
     for i, file_path in enumerate(files):
@@ -1751,6 +1779,7 @@ def _civarchive_scan(files, update_previews, overwrite_toggle, create_html, prog
             archived = _civarchive_listing_for(file_path, adapter)
             if not archived:
                 counts['not_archived'] += 1
+                counts['not_archived_files'].append(file_path)
                 continue
             if update_previews:
                 save_preview(file_path, {'items': [archived]}, overwrite_toggle)
@@ -1761,10 +1790,40 @@ def _civarchive_scan(files, update_previews, overwrite_toggle, create_html, prog
             counts['updated'] += 1
         except Exception as e:
             counts['errors'] += 1
+            counts['error_files'].append(file_path)
             print(f"[CivitAI Browser Neo] CivArchive scan failed for {name}: {e}")
 
-    print(f"[CivitAI Browser Neo] CivArchive scan: {counts}")
+    print(f"[CivitAI Browser Neo] CivArchive scan: {counts['updated']} updated, "
+          f"{counts['not_archived']} not found, {counts['errors']} failed")
+    for file_path in counts['not_archived_files']:
+        print(f"[CivitAI Browser Neo]   not on CivArchive: {file_path}")
     return counts
+
+
+def _display_model_path(file_path):
+    """A model path shortened to the models root when it lives under it."""
+    root = gl.main_folder
+    if root:
+        try:
+            rel = os.path.relpath(file_path, root)
+            if not rel.startswith('..'):
+                return rel
+        except ValueError:  # another drive on Windows
+            pass
+    return file_path
+
+
+def _file_list_details_html(label, file_paths):
+    """A collapsible list of model files for a scan summary."""
+    items = ''.join(
+        f'<li><code>{html.escape(_display_model_path(fp))}</code></li>'
+        for fp in sorted(file_paths, key=lambda p: os.path.basename(p).lower())
+    )
+    return (
+        '<details style="margin-top:6px;"><summary style="cursor:pointer;">'
+        f'{html.escape(label)} ({len(file_paths)})</summary>'
+        f'<ul style="margin:6px 0 0 18px;max-height:320px;overflow-y:auto;">{items}</ul></details>'
+    )
 
 
 def _civarchive_scan_summary_html(counts):
@@ -1773,6 +1832,10 @@ def _civarchive_scan_summary_html(counts):
         f"🗄️ <strong>Models outside CivitAI:</strong> {counts['updated']} updated from CivArchive, "
         f"{counts['not_archived']} not found on CivArchive"
         + (f", {counts['errors']} failed (see terminal)" if counts['errors'] else '')
+        + (_file_list_details_html('Show models not found on CivArchive', counts['not_archived_files'])
+           if counts.get('not_archived_files') else '')
+        + (_file_list_details_html('Show models that failed', counts['error_files'])
+           if counts.get('error_files') else '')
         + '</div>'
     )
 
@@ -3270,14 +3333,23 @@ def collect_update_items(outdated_set, api_response, file_paths):
     items.sort(key=_mtime_key)
     return items
 
-def get_content_choices(scan_choices=False):
+def get_content_choices(scan_choices=False, folders_only=False):
+    """CivitAI content types offered in the UI.
+
+    folders_only drops the types that live in another type's folder (UNet, CLIP, LLM,
+    VisionLanguage — see _api.CONTENT_TYPE_FOLDER_ALIASES): on disk they cannot be
+    told apart from Checkpoint / TextEncoder, so local views offer only the folder
+    type. scan_choices implies folders_only and prepends 'All'.
+    """
     content_list = [
-        'Checkpoint', 'TextualInversion', 'LORA', 'Poses', 'Controlnet', 'Detection',
-        'VAE', 'Upscaler', 'Wildcards', 'AestheticGradient', 'MotionModule', 'Workflows', 'Other'
+        'Checkpoint', 'UNet', 'TextualInversion', 'LORA', 'VAE', 'TextEncoder', 'CLIP',
+        'LLM', 'VisionLanguage', 'CLIPVision', 'Poses', 'Controlnet', 'Detection',
+        'Upscaler', 'Wildcards', 'AestheticGradient', 'MotionModule', 'Other'
     ]
+    if scan_choices or folders_only:
+        content_list = [ct for ct in content_list if ct not in _api.CONTENT_TYPE_FOLDER_ALIASES]
     if scan_choices:
         content_list.insert(0, 'All')
-        return content_list
     return content_list
 
 def get_save_path_and_name(install_path, file_name, api_response, sub_folder=None):
@@ -3853,10 +3925,12 @@ def get_model_categories():
         'Qwen 2.1': ['QWEN 2.1', 'QWEN IMAGE 2.1', 'QWEN-IMAGE-2.1'],
         'Qwen': ['QWEN'],
         'MiniMax H3': ['MINIMAX H3', 'MINIMAX-H3'],
+        'Ming Image': ['MING IMAGE', 'MING-IMAGE'],
         'MOSS Image': ['MOSS IMAGE', 'MOSS-IMAGE'],
         'Iris 3B': ['IRIS 3B', 'IRIS-3B'],
         'Z-Image': ['Z-IMAGE', 'ZIMAGE', 'Z IMAGE', 'ZIMAGETURBO', 'ZIMAGEBASE'],
         'Ernie': ['ERNIE'],
+        'Fibo': ['FIBO'],
         'Lumina': ['LUMINA'],
         'Anima': ['ANIMA'],
         'Chroma': ['CHROMA'],
@@ -4206,6 +4280,112 @@ def get_model_info_for_organization(file_path):
     print(f"[Civitai Browser Neo] ⚠️ Could not determine baseModel for: {model_name}")
     return None, model_name, sidecar_tags, manual_category
 
+# Content types that never get a base-model folder: one text encoder serves
+# several image models, so any single base-model folder is wrong for the rest.
+BASE_LESS_CONTENT_TYPES = frozenset({'TextEncoder'})
+
+
+def _header_kind(content_type):
+    """Which header detector applies to a content type ('lora' / 'checkpoint' / None)."""
+    if content_type in _org_paths.LORA_CONTENT_TYPES:
+        return 'lora'
+    if content_type == 'Checkpoint':
+        return 'checkpoint'
+    return None
+
+
+def _first_folder(current_dir, root_folder):
+    """First path segment of current_dir below root_folder ('' when the file sits in the root)."""
+    try:
+        rel = os.path.relpath(current_dir, root_folder)
+    except ValueError:
+        return ''
+    if rel in ('.', '') or rel.startswith('..'):
+        return ''
+    return rel.split(os.sep)[0]
+
+
+def reconcile_base_model(civitai_base, header_bases, current_folder=''):
+    """Pick the base model to organize a file by. Returns (base_model or None, source).
+
+    header_bases: names detected from the file header (_model_arch.detect_bases);
+    several names = the header cannot tell them apart; empty = unknown.
+    current_folder: first folder of the file below its content-type root.
+
+    * CivitAI agrees with the header -> CivitAI's name (it can name fine-tunes the
+      header cannot, e.g. Illustrious on an SDXL file).
+    * They disagree, or CivitAI has nothing -> the header, when it names one family.
+      An ambiguous header keeps the file where it is if that folder is one of the
+      candidates, else gives no answer.
+    * No header answer -> CivitAI, except that a bare "Other" never pulls a file out
+      of the family folder it already sits in (a FIBO 2 GGUF listed as "Other").
+    """
+    header_bases = list(header_bases or ())
+    civitai_folder = normalize_base_model(civitai_base) if civitai_base else None
+    if civitai_folder == 'Other':
+        civitai_folder = None
+    header_folders = []
+    for base in header_bases:
+        folder = normalize_base_model(base)
+        if folder and folder != 'Other' and folder not in header_folders:
+            header_folders.append(folder)
+
+    if header_folders:
+        if civitai_folder and civitai_folder in header_folders:
+            return civitai_base, 'civitai'
+        if len(header_folders) == 1:
+            return next(b for b in header_bases if normalize_base_model(b) == header_folders[0]), 'header'
+        if current_folder:
+            current = normalize_base_model(current_folder) if current_folder not in header_folders else current_folder
+            if current in header_folders:
+                return next(b for b in header_bases if normalize_base_model(b) == current), 'header'
+        return None, 'header'
+
+    if civitai_folder:
+        return civitai_base, 'civitai'
+    if civitai_base and not current_folder:
+        return civitai_base, 'civitai'  # "Other" from the root still goes to Other/
+    return None, 'civitai'
+
+
+def _compact(name):
+    return re.sub(r'[^a-z0-9]', '', str(name or '').lower())
+
+
+def existing_family_folder(root_folder, folder_name, base_names=(), subdir_cache=None):
+    """The folder to use for folder_name under root_folder.
+
+    folder_name itself when it exists. Otherwise an existing subfolder that is the
+    same family under the user's own spelling: 'Flux3' for 'Flux.3', or a more
+    specific version the file's own base name also carries ('Fibo2' for 'Fibo'
+    when the base is 'Fibo 2.0 Turbo'). Only a unique match counts; 'Other' and
+    nested targets (Wan/I2V) are never aliased.
+    """
+    if not folder_name or folder_name == 'Other' or os.sep in folder_name or '/' in folder_name:
+        return folder_name
+    if os.path.isdir(os.path.join(root_folder, folder_name)):
+        return folder_name
+    cache = subdir_cache if subdir_cache is not None else {}
+    if root_folder not in cache:
+        try:
+            cache[root_folder] = [d for d in os.listdir(root_folder)
+                                  if os.path.isdir(os.path.join(root_folder, d))]
+        except OSError:
+            cache[root_folder] = []
+    target = _compact(folder_name)
+    names = [_compact(n) for n in base_names if n]
+    matches = []
+    for sub in cache[root_folder]:
+        key = _compact(sub)
+        if not key:
+            continue
+        same = key == target
+        more_specific = key.startswith(target) and any(n.startswith(key) for n in names)
+        if same or more_specific:
+            matches.append(sub)
+    return matches[0] if len(matches) == 1 else folder_name
+
+
 def analyze_organization_plan(folders, progress=None, organize_by_base=True, organize_by_category=False):
     """
     Analyze current model files and create an organization plan.
@@ -4254,6 +4434,8 @@ def analyze_organization_plan(folders, progress=None, organize_by_base=True, org
 
     files_processed = 0
     total_files = len(files)
+    excluded_files = 0   # content types never organized by base model (text encoders)
+    _subdir_cache = {}   # root folder -> its immediate subfolders (existing_family_folder)
 
     # Nothing to do if both modes are disabled
     if not organize_by_base and not organize_by_category:
@@ -4265,10 +4447,6 @@ def analyze_organization_plan(folders, progress=None, organize_by_base=True, org
         if progress is not None:
             file_name = os.path.basename(file_path)
             progress(files_processed / total_files, desc=f"Analyzing: {file_name}")
-
-        base_model_raw, model_name, tags, manual_category = get_model_info_for_organization(file_path)
-        file_stem = os.path.splitext(os.path.basename(file_path))[0]
-        description = _lora_dex_description(file_path)
 
         # Get current directory and determine root model-type folder.
         # Resolved by longest matching configured root rather than by folder name:
@@ -4284,17 +4462,38 @@ def analyze_organization_plan(folders, progress=None, organize_by_base=True, org
             continue
         root_folder = str(root_folder)
 
+        # Text encoders serve several image models (one Qwen3.5 encoder feeds MOSS,
+        # MiniMax H3...): a base-model folder would be wrong for all but one.
+        if content_type in BASE_LESS_CONTENT_TYPES:
+            excluded_files += 1
+            continue
+
+        base_model_raw, model_name, tags, manual_category = get_model_info_for_organization(file_path)
+        file_stem = os.path.splitext(os.path.basename(file_path))[0]
+        description = _lora_dex_description(file_path)
+
         is_lora = content_type in _org_paths.LORA_CONTENT_TYPES
 
         # Determine base-model folder segment (may be empty if organize_by_base is False)
         base_model_folder = ''
+        base_source = 'civitai'
         if organize_by_base:
+            # The file's own header outranks CivitAI's listing label (see
+            # reconcile_base_model); CivitAI still names fine-tunes the header
+            # cannot tell apart (Illustrious vs Pony on an SDXL file).
+            header_bases = _model_arch.detect_bases(file_path, _header_kind(content_type))
+            base_model_raw, base_source = reconcile_base_model(
+                base_model_raw, header_bases, _first_folder(current_dir, root_folder))
             if not base_model_raw:
                 organization_plan['files_without_info'] += 1
                 continue
             base_model_folder = normalize_base_model(base_model_raw)
             if not base_model_folder:
                 continue
+            # Reuse the folder the user already keeps this family in (Fibo2 for
+            # "Fibo", Flux3 for "Flux.3") instead of creating a parallel one.
+            base_model_folder = existing_family_folder(
+                root_folder, base_model_folder, [base_model_raw] + list(header_bases), _subdir_cache)
             organization_plan['files_with_info'] += 1
         elif base_model_raw:
             # Count as with-info even if base model is not being used for sorting
@@ -4350,7 +4549,8 @@ def analyze_organization_plan(folders, progress=None, organize_by_base=True, org
             'base_model': target_suffix,
             'category': category or '',
             'model_name': model_name,
-            'size': os.path.getsize(file_path) if os.path.exists(file_path) else 0
+            'size': os.path.getsize(file_path) if os.path.exists(file_path) else 0,
+            'source': base_source,  # 'civitai' or 'header' (file header overrode CivitAI)
         })
 
         # Update summary
@@ -4363,7 +4563,8 @@ def analyze_organization_plan(folders, progress=None, organize_by_base=True, org
         organization_plan['summary'][target_suffix]['count'] += 1
         organization_plan['summary'][target_suffix]['size'] += organization_plan['moves'][-1]['size']
 
-    organization_plan['total_files'] = total_files
+    organization_plan['total_files'] = total_files - excluded_files
+    organization_plan['excluded_files'] = excluded_files
 
     return organization_plan
 
@@ -4833,19 +5034,30 @@ def validate_organization(folders, organize_by_base=True, organize_by_category=F
     for m in misplaced:
         current_folder = os.path.basename(os.path.dirname(m['from']))
         expected_folder = m['base_model']
+        header_mark = (' <span title="Family read from the file header; it overrides the CivitAI listing"'
+                       ' style="font-size:11px;opacity:0.75;">· file header</span>'
+                       if m.get('source') == 'header' else '')
         rows_html += f'''
         <tr style="border-bottom:1px solid var(--border-color-primary);">
             <td style="padding:6px 10px;font-family:monospace;font-size:12px;">{m['model_name']}</td>
             <td style="padding:6px 10px;text-align:center;color:#e57373;">{current_folder or '(root)'}</td>
             <td style="padding:6px 10px;text-align:center;">→</td>
-            <td style="padding:6px 10px;text-align:center;color:#81c784;">{expected_folder}/</td>
+            <td style="padding:6px 10px;text-align:center;color:#81c784;">{expected_folder}/{header_mark}</td>
         </tr>'''
 
     no_meta_note = (
         f'<div style="margin-top:12px;padding:10px;background:#fff3cd;border-radius:5px;font-size:13px;">'
-        f'⚠️ {no_meta} file(s) have no .json metadata and were skipped.</div>'
+        f'⚠️ {no_meta} file(s) have no base model (no CivitAI data and an unrecognised file header)'
+        f' and were skipped.</div>'
         if no_meta > 0 else ''
     )
+    excluded = plan.get('excluded_files', 0)
+    if excluded:
+        no_meta_note += (
+            f'<div style="margin-top:8px;padding:10px;background:var(--background-fill-secondary);'
+            f'border-radius:5px;font-size:13px;">ℹ️ {excluded} text encoder(s) left in place: one encoder'
+            f' serves several image models, so they are not sorted by base model.</div>'
+        )
 
     html = f'''
     <div style="padding:15px;border:1px solid var(--border-color-primary);border-radius:8px;margin:10px 0;">
@@ -5844,9 +6056,6 @@ def generate_dashboard_statistics(selected_types, hide_empty_categories=True, de
         elif content_type == 'Wildcards':
             folder = _api.contenttype_folder('Wildcards')
             wildcard_extensions = ('.txt', '.yaml', '.yml')
-        elif content_type == 'Workflows':
-            folder = _api.contenttype_folder('Workflows')
-            wildcard_extensions = ('.json', '.workflow')
         else:
             folder = _api.contenttype_folder(content_type)
             wildcard_extensions = MODEL_EXTENSIONS
@@ -5959,7 +6168,7 @@ def generate_dashboard_statistics(selected_types, hide_empty_categories=True, de
             category = content_type
             for root, dirs, files in os.walk(folder_str):
                 for file in files:
-                    if file.endswith(wildcard_extensions if content_type in ['Wildcards', 'Workflows'] else MODEL_EXTENSIONS):
+                    if file.endswith(wildcard_extensions if content_type == 'Wildcards' else MODEL_EXTENSIONS):
                         file_path = os.path.join(root, file)
                         try:
                             file_size = os.path.getsize(file_path)
@@ -5968,7 +6177,7 @@ def generate_dashboard_statistics(selected_types, hide_empty_categories=True, de
                             total_files += 1
                             total_size += file_size
                             per_file_records.append({'name': file, 'path': file_path, 'size': file_size, 'category': category})
-                            if detect_orphans and content_type not in ('Wildcards', 'Workflows'):
+                            if detect_orphans and content_type != 'Wildcards':
                                 _js = os.path.splitext(file_path)[0] + '.json'
                                 if not os.path.exists(_js):
                                     orphans_no_json.append({'name': file, 'path': file_path, 'size': file_size})
@@ -6627,7 +6836,9 @@ def _render_local_slice(page):
     start = page * size
     page_items = items[start:start + size]
     bar = _build_local_pagination_bar(page, pages, total)
-    grid = _api.model_list_html({'items': page_items, 'metadata': data.get('metadata', {})}, target='local')
+    metadata = data.get('metadata', {}) or {}
+    grid = _api.model_list_html({'items': page_items, 'metadata': metadata}, target='local',
+                                base_filter=metadata.get('local_base_filter') or None)
     return gr.update(value=bar + grid + bar)
 
 
@@ -6909,7 +7120,9 @@ def render_local_browser(content_type, base_filter, use_search_term, search_term
 
     # Publish to gl.local_json_data (NOT gl.json_data) so the Local detail panel can
     # resolve clicked cards without clobbering the Browser tab's dataset/pagination.
-    gl.local_json_data = {'items': items, 'metadata': {}}
+    # The base-model filter travels with the cached grid so every page / re-sort
+    # scopes the card status (outdated or not) to the selected families.
+    gl.local_json_data = {'items': items, 'metadata': {'local_base_filter': bf}}
 
     debug_print(f"Local — rendering {len(items)} card(s)"
                 + (f" after base-model filter {bf}" if bf else ""))

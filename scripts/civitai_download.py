@@ -461,7 +461,9 @@ def _resolve_versions_to_download(versions_list, model_folder, base_filter=None,
         ver.get('id') not in installed_ver_ids for ver in family_result
     )
     if family_updates_anything:
-        return family_result
+        # Only the families that actually have something new: an up-to-date family
+        # (e.g. Anima next to a behind MOSS) must not be re-downloaded.
+        return [ver for ver in family_result if ver.get('id') not in installed_ver_ids]
 
     # --- Phase 2: baseModel fallback (author renamed version scheme) ---
     seen_ids = set()
@@ -482,7 +484,7 @@ def _resolve_versions_to_download(versions_list, model_folder, base_filter=None,
         ver.get('id') not in installed_ver_ids for ver in base_result
     )
     if base_updates_anything:
-        return base_result
+        return [ver for ver in base_result if ver.get('id') not in installed_ver_ids]
 
     # Installed but already up to date across every detected family/base → nothing to do.
     # (Only reachable when some version of THIS model is on disk.)
@@ -891,10 +893,19 @@ def update_selected_models(trigger_value, download_start, create_json, current_h
     keep = _keep_from_mode(update_mode)
     print(f"[CivitAI Browser Neo] update_selected_models triggered with {trigger_value!r}")
     try:
-        model_list = json.loads(trigger_value)  # plain list of "Name (id)" strings
+        # Browser Update Mode: plain list of "Name (id)" strings.
+        # Local grid: {"scope": "local", "models": [...]} — honors its Base model filter.
+        model_list = json.loads(trigger_value)
     except Exception as e:
         print(f"[CivitAI Browser Neo] update_selected_models: failed to parse trigger_value: {e}")
         return update_all_models(download_start, create_json, current_html, keep_installed=keep)
+    base_filter = None
+    if isinstance(model_list, dict):
+        if model_list.get('scope') == 'local':
+            base_filter = local_grid_base_filter()
+        model_list = model_list.get('models') or []
+    if not isinstance(model_list, list):
+        model_list = []
     # Defensive: reject empty entries so a race/pagination bug doesn't enqueue a
     # phantom item with an empty model_string.
     filtered = [s for s in model_list if isinstance(s, str) and s.strip()]
@@ -904,8 +915,17 @@ def update_selected_models(trigger_value, download_start, create_json, current_h
     if not model_list:
         print("[CivitAI Browser Neo] update_selected_models: model_list empty after filtering, falling back to update_all_models")
         return update_all_models(download_start, create_json, current_html, keep_installed=keep)
-    print(f"[CivitAI Browser Neo] update_selected_models: enqueuing {len(model_list)} model(s): {model_list}")
-    return selected_to_queue(json.dumps(model_list), None, download_start, create_json, current_html, keep_installed=keep, origin='local')
+    print(f"[CivitAI Browser Neo] update_selected_models: enqueuing {len(model_list)} model(s): {model_list}"
+          + (f" (base filter {base_filter})" if base_filter else ""))
+    return selected_to_queue(json.dumps(model_list), None, download_start, create_json, current_html,
+                             keep_installed=keep, origin='local', base_filter=base_filter)
+
+
+def local_grid_base_filter():
+    """Base model filter the Local grid was loaded with (render_local_browser), or None."""
+    data = getattr(gl, 'local_json_data', None)
+    metadata = (data.get('metadata') or {}) if isinstance(data, dict) else {}
+    return list(metadata.get('local_base_filter') or []) or None
 
 
 def download_single_update(trigger_value, download_start, create_json, current_html, update_mode='Replace installed'):
@@ -1036,7 +1056,7 @@ def _resolve_auto_organize_path(model_id, install_path):
     # Determine which content-type root we are under
     root_folder = None
     content_type = None
-    for ct in ['Checkpoint', 'LORA', 'TextualInversion', 'Poses', 'Controlnet', 'VAE', 'Wildcards', 'AestheticGradient', 'MotionModule', 'Workflows', 'Upscaler', 'Detection', 'Other']:
+    for ct in ['Checkpoint', 'LORA', 'TextualInversion', 'Poses', 'Controlnet', 'VAE', 'TextEncoder', 'CLIPVision', 'Wildcards', 'AestheticGradient', 'MotionModule', 'Upscaler', 'Detection', 'Other']:
         folder = _api.contenttype_folder(ct)
         if folder and os.path.normpath(install_path).lower() == os.path.normpath(folder).lower():
             root_folder = folder
@@ -2033,7 +2053,7 @@ def _download_create_thread(download_finish, queue_trigger, progress):
                 info_to_json(path_to_new_file, item['model_id'], item['model_sha256'], unpackList,
                              model_json=item.get('model_json'))
 
-                if _item_content_type == 'Checkpoint' and os.path.exists(path_to_new_file):
+                if _api.folder_content_type(_item_content_type) == 'Checkpoint' and os.path.exists(path_to_new_file):
                     sidecar_path = os.path.splitext(path_to_new_file)[0] + '.json'
                     sidecar_data = _api.safe_json_load(sidecar_path) if os.path.exists(sidecar_path) else {}
                     sidecar_data = sidecar_data if isinstance(sidecar_data, dict) else {}
@@ -2080,7 +2100,14 @@ def _download_create_thread(download_finish, queue_trigger, progress):
         card_name = None
     else:
         model_string = f"{item['model_name']} ({item['model_id']})"
-        (card_name, _, _) = _file.card_update(item['model_versions'], model_string, item['version_name'], True)
+        # Full version list + the Local grid's filter, so the refreshed card gets the
+        # same colour as a fresh render (per family, not "is the first version installed").
+        _model_items = (item.get('model_json') or {}).get('items') or []
+        _versions = next((it.get('modelVersions') for it in _model_items
+                          if _api.model_id_matches(it.get('id'), item['model_id'])), None)
+        _card_filter = local_grid_base_filter() if item.get('origin') == 'local' else None
+        (card_name, _, _) = _file.card_update(item['model_versions'], model_string, item['version_name'], True,
+                                              versions=_versions, base_filter=_card_filter)
 
     # Log final download status before removing from queue
     if gl.cancel_status:

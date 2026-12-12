@@ -8,7 +8,7 @@
 
 [![Forge Neo](https://img.shields.io/badge/Forge-Neo-blue)](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo)
 [![Gradio](https://img.shields.io/badge/Gradio-4.40.0-orange)](https://gradio.app/)
-[![Version](https://img.shields.io/badge/Version-1.1.0-brightgreen)](https://github.com/eduardoabreu81/sd-civitai-browser-neo/wiki/Changelog)
+[![Version](https://img.shields.io/badge/Version-1.2.0-brightgreen)](https://github.com/eduardoabreu81/sd-civitai-browser-neo/wiki/Changelog)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Wiki](https://img.shields.io/badge/📖-Wiki-blueviolet)](https://github.com/eduardoabreu81/sd-civitai-browser-neo/wiki)
 
@@ -34,6 +34,26 @@ Browse, download, and manage your model library directly inside Forge Neo — mu
 ---
 
 ## 🆕 What's New
+
+### v1.2.0 — Organization Reads the File
+
+- **Validate Organization checks the file itself** — it used to trust CivitAI's base-model label alone, so it proposed moving Anima LoRAs listed as Krea 2 or Illustrious, renaming your `Fibo2/` and `Flux3/` folders to `Fibo/` and `Flux.3/`, and sending a FIBO 2 file listed as "Other" to `Other/`. It now reads the safetensors header: when the file and the label disagree, the file wins, files without metadata are organized by their header, an existing folder of the same family is reused instead of a new one, and "Other" never pulls a file out of its family folder. Text encoders are left out of base-model organization
+- **Which files CivArchive does not know** — the Organization scan summary lists the files not found on CivArchive (and the ones that failed), relative to your models folder, instead of only counting them
+- **Readable content types** — the content-type pickers in the Browser, Local Models, Organization and Dashboard show *Embedding*, *Text Encoder*, *CLIP Vision*... instead of CivitAI's type ids; saved defaults keep working
+- **Update selected stays in the filter** — in the Local tab filtered to one base model, **Update selected** only updates that family; before, it queued the newest version of every family the model was installed for, re-downloading current ones
+- **An update for one family is no longer hidden by another** — a model installed for two families (Anima and MOSS Image, for example) turned green as soon as one was current; each family is now checked, and an active base-model filter limits the check to the families you selected
+- **Fixed re-uploads show as updates** — a creator's fixed version uploaded under the same file name was taken for the installed one; the card now matches versions by their ID or hash, and the file name only for old installs without that information
+- **Send to txt2img switches tabs again** — from the Browser tab it filled the prompt but stayed on the Browser; it now opens txt2img's Generation tab and scrolls to the prompt. Pictures made in ComfyUI no longer paste their whole workflow into the parameters, which took up to 5 seconds
+
+### v1.1.2 — Content Types in Sync
+
+- **New content types for the newer architectures** — the **Content type** filter now offers **UNet**, **TextEncoder**, **CLIP**, **LLM**, **VisionLanguage** and **CLIPVision**, as CivitAI does. Diffusion-only UNets (MiniMax H3, Krea 2, MOSS Image) go to the checkpoint folder. Text encoders, including CLIP, LLM and VisionLanguage uploads such as the Qwen3 encoders for Z-Image, go to `models/text_encoder` (or your `--text-encoder-dirs`), where Forge Neo's VAE / Text Encoder menu finds them. CLIP Vision models go to the IP-Adapter's `clip_vision` folder. See [Supported Model Types](https://github.com/eduardoabreu81/sd-civitai-browser-neo/wiki/Supported-Model-Types).
+- **Types Forge Neo cannot use are gone** — **Workflows**, **ComfyWorkflows** (ComfyUI workflows) and **Hypernetwork** no longer appear in the filter or in search results, even when no content type is selected.
+
+### v1.1.1 — Base-Model Filters in Sync
+
+- **The base-model filter matches what Forge Neo runs today** — the list was checked again against CivitAI and the Forge Neo extensions. New: **MiniMax H3 Image**, **Fibo 2.0** and **Fibo 2.0 Turbo**, **Ming Image Design 0.1** and **Ming Image Design Layer 0.1**, with their own card badges and organization folders (`Fibo/`, `Ming Image/`; H3 Image goes to `MiniMax H3/`). See [Supported Model Types](https://github.com/eduardoabreu81/sd-civitai-browser-neo/wiki/Supported-Model-Types).
+- **Labels that find nothing or do not run are gone** — **SDXL Turbo** (CivitAI returns no models for it), **MOSS Image Base** (CivitAI merged it into **MOSS Image**, and Hugging Face and ModelScope results are now labeled the same way), **Flux.2 D** and **Wan Video 2.2 TI2V-5B** (Forge Neo runs Flux.2 Klein and Wan 2.2 14B only). Files you already have keep their badge and folder.
 
 ### v1.1.0 — Multi-Version Pages
 
